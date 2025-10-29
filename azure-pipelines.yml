@@ -1,0 +1,128 @@
+# azure-pipelines.yml
+
+trigger:
+- main
+
+variables:
+  # The name of the Azure DevOps Service Connection used for authorization
+  azureServiceConnection: 'azure-pipeline-service-connection' 
+  # Name of the Azure Container Registry defined in Terraform
+  acrName: 'opsmasterdemoacr' 
+  # Use the build number as the image tag for versioning
+  imageTag: '$(Build.BuildId)'
+
+stages:
+- stage: Build
+  displayName: 'Build & Push Images'
+  jobs:
+  - job: BuildAndPush
+    displayName: 'Docker Build & Push'
+    pool:
+      vmImage: 'ubuntu-latest'
+    
+    steps:
+    # Authenticate to ACR
+    - task: AzureContainerRegistryAuthenticate@1
+      displayName: 'Azure Container Registry Authenticate'
+      inputs:
+        azureSubscription: '$(azureServiceConnection)'
+        # Use the name defined in the variables section
+        containerRegistry: '$(acrName).azurecr.io' 
+
+    # --- Build and Push App 1 ---
+    - task: Docker@2
+      displayName: 'Build and Push App 1'
+      inputs:
+        containerRegistry: '$(acrName).azurecr.io'
+        repository: 'app1'
+        command: 'buildAndPush'
+        Dockerfile: 'src/app1/Dockerfile'
+        tags: |
+          $(imageTag)
+    
+    # --- Build and Push App 2 ---
+    - task: Docker@2
+      displayName: 'Build and Push App 2'
+      inputs:
+        containerRegistry: '$(acrName).azurecr.io'
+        repository: 'app2'
+        command: 'buildAndPush'
+        Dockerfile: 'src/app2/Dockerfile'
+        tags: |
+          $(imageTag)
+
+    # --- Build and Push Nginx Proxy ---
+    - task: Docker@2
+      displayName: 'Build and Push Nginx Proxy'
+      inputs:
+        containerRegistry: '$(acrName).azurecr.io'
+        repository: 'nginx-proxy'
+        command: 'buildAndPush'
+        Dockerfile: 'src/nginx-proxy/Dockerfile'
+        tags: |
+          $(imageTag)
+
+    # Publish the IaC directory for the CD stage
+    - publish: iac
+      artifact: Terraform_IaC
+      displayName: 'Publish Terraform Files'
+
+
+# ----------------------------------------------------------------------
+- stage: Deploy
+  displayName: 'Infrastructure Deployment (IaC)'
+  # Define the environment for the manual approval gate
+  environment: 'production' 
+  dependsOn: Build
+  jobs:
+  - job: TerraformDeploy
+    displayName: 'Provision Infrastructure & Deploy Apps'
+    pool:
+      vmImage: 'ubuntu-latest'
+    
+    steps:
+    # Download the IaC artifact from the Build stage
+    - download: current
+      artifact: Terraform_IaC
+      displayName: 'Download Terraform Files'
+
+    - task: TerraformInstaller@1
+      displayName: 'Install Terraform'
+      inputs:
+        terraformVersion: 'latest'
+    
+    # 1. Initialize Terraform
+    - task: TerraformTaskV4@4
+      displayName: 'Terraform Init (Backend Setup)'
+      inputs:
+        provider: 'azurerm'
+        command: 'init'
+        backendServiceArm: '$(azureServiceConnection)' # Use the Service Connection
+        backendAzureRmResourceGroupName: 'tfstate-rg-opsmaster'
+        backendAzureRmStorageAccountName: 'tfstatedemoacc123456'
+        backendAzureRmContainerName: 'tfstate'
+        backendAzureRmKey: 'nginx-proxy-project.tfstate'
+        workingDirectory: '$(Pipeline.Workspace)/Terraform_IaC'
+
+    # 2. Plan Terraform
+    - task: TerraformTaskV4@4
+      displayName: 'Terraform Plan'
+      inputs:
+        provider: 'azurerm'
+        command: 'plan'
+        environmentServiceNameAzureRM: '$(azureServiceConnection)'
+        workingDirectory: '$(Pipeline.Workspace)/Terraform_IaC'
+        # Pass the image tag as a variable to Terraform
+        commandOptions: '-var acr_image_tag=$(imageTag)'
+        # Output the plan file
+        planOutputPath: '$(Pipeline.Workspace)/Terraform_IaC/tfplan'
+
+    # 3. Apply Terraform (After Manual Approval Gate)
+    - task: TerraformTaskV4@4
+      displayName: 'Terraform Apply'
+      inputs:
+        provider: 'azurerm'
+        command: 'apply'
+        environmentServiceNameAzureRM: '$(azureServiceConnection)'
+        workingDirectory: '$(Pipeline.Workspace)/Terraform_IaC'
+        planOutputPath: '$(Pipeline.Workspace)/Terraform_IaC/tfplan'
